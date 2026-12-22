@@ -1,0 +1,103 @@
+# aioschulmanager
+
+Asynchronous Python client for the [Schulmanager Online](https://www.schulmanager-online.de/)
+API, built on `aiohttp`. It is the API layer of the
+[Schulmanager Online integration for Home Assistant](https://github.com/rwunsch/schulmanager-online-hass),
+split out so it can be used and tested without Home Assistant.
+
+Schulmanager Online has no documented public API. This client follows what the public web
+client sends; the server can change without notice.
+
+## Installation
+
+```bash
+pip install aioschulmanager
+```
+
+Requires Python 3.12 or newer. The only dependency is `aiohttp`.
+
+## Usage
+
+```python
+import asyncio
+from datetime import date, timedelta
+
+import aiohttp
+
+from aioschulmanager import SchulmanagerAPI, SchulmanagerAuthError
+
+
+async def main() -> None:
+    async with aiohttp.ClientSession() as session:
+        api = SchulmanagerAPI("parent@example.com", "password", session)
+        try:
+            await api.authenticate()
+        except SchulmanagerAuthError:
+            print("Login rejected")
+            return
+
+        if accounts := api.get_multiple_accounts():
+            # The account belongs to several schools: pick one by its user id.
+            await api.authenticate(user_id=accounts[0]["id"])
+
+        for student in await api.get_students():
+            today = date.today()
+            schedule = await api.get_schedule(student["id"], today, today + timedelta(days=7))
+            print(student["id"], len(schedule["lessons"]), "lessons")
+
+
+asyncio.run(main())
+```
+
+Pass the `aiohttp.ClientSession` of your application. Clients that share a session also share
+the discovered `bundleVersion` (see below), so the public web app is not fetched once per client.
+
+## What the client handles
+
+- **Login** with e-mail or username and password, multi-school accounts (`multipleAccounts`),
+  two-factor codes (`SchulmanagerTwoFactorError` names the method, `email` or `totp`) and
+  remembered devices (`user_device`, with `on_device_update` called on every change).
+- **Batched calls** to `/api/calls`: every read is one or more `{moduleName, endpointName,
+  parameters}` requests sent together, and every result is checked on its own status.
+- **bundleVersion discovery**: the API rejects requests without the current version of the web
+  client. The client reads it from the public web app (bounded: at most 96 resources, two import
+  levels, 30 seconds) and discovers it again only after the server rejected it, at most once an
+  hour. When discovery fails it falls back to the last version the server accepted.
+- **Rolling tokens**: a token the server renews in the `x-new-bearer-token` response header is
+  taken over when it is a plausible, unexpired JWT.
+- **401 and 403 are told apart.** Only a rejected login raises `SchulmanagerAuthError`. A 401 or
+  403 from a module after a successful login is a permission problem and raises
+  `SchulmanagerAPIError` with `reason == "access_denied"`; the client logs in again at most once
+  per request, and not at all where a new login cannot change the answer. A login refused because
+  the school blocks the network raises `SchulmanagerAPIError` with
+  `reason == "untrusted_network"`.
+
+Every error carries a fixed `reason` category and a `retryable` flag; messages never contain
+server responses, tokens or personal data.
+
+## Errors
+
+| Exception | Meaning |
+| --- | --- |
+| `SchulmanagerAPIError` | Base class. `reason`, `retryable`, `api_status`. |
+| `SchulmanagerAuthError` | The login was rejected: new credentials are needed. |
+| `SchulmanagerTwoFactorError` | The password was accepted; a two-factor code is needed. |
+| `BundleDetectionError` | `detect_bundle_version` could not find the version. The client itself never raises it. |
+
+## Development
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -e ".[test]"
+.venv/bin/pytest
+.venv/bin/ruff check src tests
+.venv/bin/mypy
+```
+
+The tests answer every request with [aioresponses](https://github.com/pnuckowski/aioresponses);
+they use no account and no network. The bundle fixtures in `tests/fixtures/bundle` are small
+excerpts of the public, unauthenticated web app (see their README).
+
+## Licence
+
+Apache License 2.0, see [LICENSE](LICENSE).

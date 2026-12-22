@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aioschulmanager"
+version = "0.1.0"
+description = "Asynchronous Python client for the Schulmanager Online API"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [{ name = "Robert Wunsch" }]
+keywords = ["schulmanager", "school", "asyncio", "aiohttp", "api"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = ["aiohttp>=3.9"]
+
+[project.optional-dependencies]
+test = [
+    "aioresponses>=0.7.6",
+    # aioresponses 0.7.9 cannot build responses for aiohttp 3.14 yet.
+    "aiohttp<3.14",
+    "mypy>=1.10",
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+]
+
+[project.urls]
+Source = "https://github.com/rwunsch/aioschulmanager"
+Issues = "https://github.com/rwunsch/aioschulmanager/issues"
+"Home Assistant integration" = "https://github.com/rwunsch/schulmanager-online-hass"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aioschulmanager"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "BLE"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["BLE"]
+# The client turns every unexpected failure into a typed SchulmanagerAPIError on purpose.
+"src/aioschulmanager/client.py" = ["BLE001"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["src/aioschulmanager", "tests"]
