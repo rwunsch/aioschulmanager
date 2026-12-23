@@ -75,6 +75,36 @@ the discovered `bundleVersion` (see below), so the public web app is not fetched
 Every error carries a fixed `reason` category and a `retryable` flag; messages never contain
 server responses, tokens or personal data.
 
+## Parsing answers
+
+`aioschulmanager.parsing` holds pure functions that turn answers into plain dicts, lists and
+dataclasses: no network and no clock. Where a result depends on the date, time or time zone,
+the caller passes it (`today`, `now`, `zone`).
+
+```python
+from datetime import datetime, timedelta
+
+from aioschulmanager.parsing import (
+    add_free_hours_to_schedule,
+    process_schedule,
+    schedule_views,
+    time_derived_fields,
+)
+
+now = datetime.now()  # naive local wall-clock time, like the school's lesson times
+class_hours = await api.get_class_hours()
+answer = await api.get_schedule(student_id, start, end)
+lessons = add_free_hours_to_schedule(process_schedule(answer, class_hours), class_hours, start, end)
+fields = time_derived_fields(lessons, now)
+print(schedule_views.get_next_lesson_state(fields))  # e.g. "M at 09:53"
+```
+
+Modules: `lessons` (timetable lessons, today/next lesson/week selections, change detection),
+`periods` (class-hour times and free hours), `schedule_views`, `homework`, `exams`,
+`school_events` (school calendar with recurrence), `meetings` (parent-teacher meetings, parent
+talks, conferences, learning units) and `institution`. The parsers came from the Home Assistant
+integration unchanged; the views keep its English state texts.
+
 ## Errors
 
 | Exception | Meaning |
