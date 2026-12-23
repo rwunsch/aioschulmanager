@@ -31,6 +31,12 @@ def extract_items(payload: Any, key: str | None = None) -> list[Any] | None:
     return None
 
 
+def items_or_empty(payload: Any, key: str | None = None) -> list[Any]:
+    """extract_items for consumers that treat anything unusable as no items."""
+    items = extract_items(payload, key)
+    return items if items is not None else []
+
+
 def parse_active_modules(data: Any) -> frozenset[str] | None:
     """Names of the school's active modules, or None when the answer is unusable.
 
