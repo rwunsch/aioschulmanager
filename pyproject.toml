@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Asynchronous Python client for the Schulmanager Online API"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 authors = [{ name = "Robert Wunsch" }]
 keywords = ["schulmanager", "school", "asyncio", "aiohttp", "api"]
