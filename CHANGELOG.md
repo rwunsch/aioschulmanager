@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 (2026-12-29)
+
+### Added
+
+- `NOTICE`: the school event parsing and the renewal of the bearer token follow
+  MichelFR/ha-schulmanager-online (MIT). The file ships in the wheel and the sdist.
+  No code changes.
+
 ## 0.2.0 (2026-12-23)
 
 ### Added
