@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from typing import Any, cast
 
@@ -50,6 +52,12 @@ AVAILABILITY_MIN_TOKEN_LIFETIME = timedelta(minutes=5)
 UNTRUSTED_NETWORK_BACKOFF = timedelta(minutes=60)
 # A refused optional read (letters, unread counts) is not asked again for this long.
 OPTIONAL_REFUSAL_WINDOW = timedelta(hours=6)
+# Batching (see SchulmanagerAPI.batched): loop turns a batch waits for more requests
+# to join, and the most requests sent in one POST.
+BATCH_GATHER_TURNS = 3
+BATCH_MAX_REQUESTS = 20
+# The body of an answer that was not JSON (see _send_calls).
+_NOT_JSON = object()
 # Lists the grading-information answer always contains (the web client reads them unguarded).
 GRADING_INFORMATION_LISTS = ("courses", "indiviualGrades", "gradingEvents", "finalGrades")
 # UI state the web client reports with its model requests on a student's grade page.
@@ -194,6 +202,17 @@ class SchulmanagerAPI:
         self.untrusted_until: datetime | None = None
         # Optional reads (letters, unread counts) refused with 403, and when.
         self._optional_refused: dict[str, datetime] = {}
+        # Requests started together inside batched() share one POST to /api/calls.
+        self._batch_depth = 0
+        self._batch_queue: list[tuple[list[dict[str, Any]], str, str | None, asyncio.Future[Any]]] = []
+        self._batch_flush: asyncio.Task[None] | None = None
+        # HTTP POSTs to /api/calls sent by this client.
+        self.posts_sent = 0
+        # One login at a time; tasks that waited for it use its result.
+        self._auth_lock = asyncio.Lock()
+        # Login attempts that have finished (see _login_once), and the last one's error.
+        self._logins_done = 0
+        self._last_login_error: Exception | None = None
 
     @staticmethod
     def _http_reason(status: int) -> str:
@@ -472,16 +491,161 @@ class SchulmanagerAPI:
         """Return multipleAccounts list if the account has multiple schools."""
         return self.multiple_accounts
 
-    async def _ensure_authenticated(self) -> None:
-        """Ensure we have a valid token."""
-        if not self.token or not self.token_expires:
-            await self._reauthenticate()
-            return
+    def _session_valid(self) -> bool:
+        """A token that is good for at least five more minutes."""
+        return bool(self.token and self.token_expires and datetime.now() < self.token_expires - timedelta(minutes=5))
 
-        # Check if token is about to expire (refresh 5 minutes early)
-        if datetime.now() >= (self.token_expires - timedelta(minutes=5)):
-            _LOGGER.debug("Token expiring soon, refreshing...")
-            await self._reauthenticate()
+    async def _ensure_authenticated(self) -> None:
+        """Ensure we have a valid token (refreshed 5 minutes before it expires)."""
+        if not self._session_valid():
+            await self._login_once(self._logins_done, force=False)
+
+    async def _login_once(self, seen_done: int, *, force: bool) -> None:
+        """Log in, unless a login attempt finished since the caller saw ``seen_done``.
+
+        Concurrent requests (see batched) can all find the session missing or
+        rejected at once; only the first logs in. The others wait for it and use
+        its token, or get its error, instead of sending more logins.
+        """
+        async with self._auth_lock:
+            if self._logins_done != seen_done:
+                if self._last_login_error is not None:
+                    raise self._last_login_error
+                return
+            if not force and self._session_valid():
+                return
+            self._last_login_error = None
+            if force:
+                self.token = None
+                self.token_expires = None
+            try:
+                await self._reauthenticate()
+            except Exception as err:
+                self._last_login_error = err
+                raise
+            finally:
+                self._logins_done += 1
+
+    @asynccontextmanager
+    async def batched(self) -> AsyncIterator[None]:
+        """Send the requests started together inside this block in one POST.
+
+        Requests that reach the network in the same moment (for example from
+        ``asyncio.gather``) share one ``/api/calls`` POST, as the web client does.
+        Each caller still gets only its own results, with its own errors, retries
+        and logins. Requests with a different token or bundle version go in their
+        own POST. When the server refuses a shared POST as a whole with 403 or
+        another 4xx (except 401, 408 and 429), each request is sent again on its
+        own, so one bad request cannot fail the others. A 401, a server error, a
+        timeout or a rate limit is given to every caller: one login answers a 401,
+        and an outage never leads to more POSTs.
+        """
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+
+    async def _post_calls(self, requests: list[dict[str, Any]], version: str, token: str | None) -> tuple[int, Any]:
+        """(HTTP status, body) of a POST to /api/calls; the body is _NOT_JSON when it was not JSON."""
+        if self._batch_depth <= 0:
+            return await self._send_calls(requests, version, token)
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._batch_queue.append((requests, version, token, future))
+        if self._batch_flush is None or self._batch_flush.done():
+            self._batch_flush = asyncio.create_task(self._flush_batch())
+        return cast(tuple[int, Any], await future)
+
+    async def _send_calls(self, requests: list[dict[str, Any]], version: str, token: str | None) -> tuple[int, Any]:
+        payload = {"bundleVersion": version, "requests": requests}
+        headers = {"Authorization": f"Bearer {token}"}
+        self.posts_sent += 1
+        async with self.session.post(CALLS_URL, json=payload, headers=headers) as response:
+            status = response.status
+            if status < 400:
+                self.adopt_renewed_token(response, token)
+            try:
+                data = await response.json()
+            except (ValueError, aiohttp.ContentTypeError):
+                data = _NOT_JSON
+        return status, data
+
+    async def _flush_batch(self) -> None:
+        """Send what joined the batch: one POST per token and bundle version."""
+        taken: list[Any] = []  # every caller taken out of the queue, until answered
+        try:
+            while self._batch_queue:
+                for _ in range(BATCH_GATHER_TURNS):
+                    await asyncio.sleep(0)
+                queued, self._batch_queue = self._batch_queue, []
+                taken = queued
+                groups: dict[tuple[str, str | None], list[Any]] = {}
+                for item in queued:
+                    groups.setdefault((item[1], item[2]), []).append(item)
+                for (version, token), items in groups.items():
+                    chunk: list[Any] = []
+                    for item in items:
+                        if chunk and sum(len(i[0]) for i in chunk) + len(item[0]) > BATCH_MAX_REQUESTS:
+                            await self._send_group(chunk, version, token)
+                            chunk = []
+                        chunk.append(item)
+                    if chunk:
+                        await self._send_group(chunk, version, token)
+        except BaseException as err:
+            # Cancelled or failed: no caller may wait forever.
+            for *_, future in taken + self._batch_queue:
+                if not future.done():
+                    future.set_exception(err if isinstance(err, Exception) else asyncio.CancelledError())
+            self._batch_queue = []
+            raise
+
+    async def _send_group(self, items: list[Any], version: str, token: str | None) -> None:
+        """Send several callers' requests in one POST and give each its own results."""
+        if len(items) == 1:
+            await self._deliver(items[0], version, token)
+            return
+        merged = [request for item in items for request in item[0]]
+        try:
+            status, data = await self._send_calls(merged, version, token)
+        except Exception as err:  # noqa: BLE001 - every caller gets the connection error
+            for *_, future in items:
+                if not future.done():
+                    future.set_exception(err)
+            return
+        if status == 403 or (400 <= status < 500 and status not in (401, 408, 429)):
+            # The whole POST was refused, which may be one request's fault (a 403 can be
+            # one module's): each request is sent again on its own, so the others are
+            # not refused with it and no read logs in again for another's refusal.
+            # A 401 (the session) is shared and answered by one login; a server error,
+            # timeout or rate limit is shared too, so it never leads to more POSTs.
+            for item in items:
+                await self._deliver(item, version, token)
+            return
+        results = data.get("results") if isinstance(data, dict) else None
+        offset = 0
+        for requests, _, _, future in items:
+            count = len(requests)
+            part: Any
+            if isinstance(results, list) and len(results) == len(merged):
+                part = {**data, "results": results[offset : offset + count]}
+            elif isinstance(data, dict):
+                part = {key: value for key, value in data.items() if key != "results"}
+            else:
+                part = data
+            offset += count
+            if not future.done():
+                future.set_result((status, part))
+
+    async def _deliver(self, item: Any, version: str, token: str | None) -> None:
+        requests, _, _, future = item
+        try:
+            answer = await self._send_calls(requests, version, token)
+        except Exception as err:  # noqa: BLE001 - handed to the caller
+            if not future.done():
+                future.set_exception(err)
+            return
+        if not future.done():
+            future.set_result(answer)
 
     async def _detect_bundle_version(self) -> str:
         """Discover from the public app; raise on failure, never return a fallback."""
@@ -612,23 +776,17 @@ class SchulmanagerAPI:
         relogged = False
         for attempt in range(2):
             version = await self._ensure_bundle_version()
-            payload = {"bundleVersion": version, "requests": requests}
             sent_token = self.token
-            headers = {"Authorization": f"Bearer {sent_token}"}
-            async with self.session.post(CALLS_URL, json=payload, headers=headers) as response:
-                status = response.status
-                if status < 400:
-                    self.adopt_renewed_token(response, sent_token)
-                try:
-                    data = await response.json()
-                except (ValueError, aiohttp.ContentTypeError):
-                    if status not in (401, 403):
-                        raise SchulmanagerAPIError(
-                            f"API response is not JSON (HTTP {status})",
-                            reason=self._http_reason(status),
-                            api_status=status if status != 200 else None,
-                        ) from None
-                    data = {}
+            sent_attempts = self._logins_done
+            status, data = await self._post_calls(requests, version, sent_token)
+            if data is _NOT_JSON:
+                if status not in (401, 403):
+                    raise SchulmanagerAPIError(
+                        f"API response is not JSON (HTTP {status})",
+                        reason=self._http_reason(status),
+                        api_status=status if status != 200 else None,
+                    )
+                data = {}
             statuses = self._response_statuses(data)
             auth_rejected = status in (401, 403) or any(code in (401, 403) for code in statuses)
             version_rejected = self._version_conflict(data)
@@ -659,9 +817,8 @@ class SchulmanagerAPI:
                     "authentication" if needs_login else "bundleVersion",
                 )
                 if needs_login:
-                    self.token = None
-                    self.token_expires = None
-                    await self._reauthenticate()
+                    # A login another request made meanwhile counts as this one's.
+                    await self._login_once(sent_attempts, force=True)
                     relogged = True
                 continue
             if not relogin and status == 200 and auth_rejected and not version_rejected:
@@ -1142,16 +1299,12 @@ class SchulmanagerAPI:
 
     async def get_letters(self) -> dict[str, Any]:
         """Get letters (Elternbriefe) for the user."""
-        requests: list[dict[str, Any]] = [
-            {"moduleName": None, "endpointName": "user-can-get-notifications"},
-            {"moduleName": "letters", "endpointName": "get-letters"},
-        ]
+        requests: list[dict[str, Any]] = [{"moduleName": "letters", "endpointName": "get-letters"}]
 
         self._raise_if_optional_refused("letters")
         try:
             response = await self._make_api_call(requests, relogin=False, ensure_session=True)
-            # The second response is the letters; the first only probes notifications.
-            letters_data = self._optional_result("letters", lambda: self._unwrap_result(response, 1, "letters"))
+            letters_data = self._optional_result("letters", lambda: self._unwrap_result(response, 0, "letters"))
 
             _LOGGER.debug("Found %d letters", len(letters_data.get("data", [])))
 
