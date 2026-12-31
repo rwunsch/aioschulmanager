@@ -84,7 +84,10 @@ async def test_refused_shared_post_is_sent_again_one_by_one(api: SchulmanagerAPI
     assert isinstance(homework, SchulmanagerAPIError)
     assert hours == HOURS
     assert [endpoints(call) for call in posts(mock)] == [
-        ["get-homework", "get-class-hours"], ["get-homework"], ["get-class-hours"]]
+        ["get-homework", "get-class-hours"],
+        ["get-homework"],
+        ["get-class-hours"],
+    ]
 
 
 async def test_expired_session_leads_to_one_login(api: SchulmanagerAPI, mock: aioresponses) -> None:
