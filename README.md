@@ -61,8 +61,10 @@ the discovered `bundleVersion` (see below), so the public web app is not fetched
   parameters}` requests sent together, and every result is checked on its own status.
   Inside `async with api.batched():`, reads started together (for example with
   `asyncio.gather`) share one POST, as the web client does. Each caller still gets only its
-  own results and errors; when the server refuses a shared POST as a whole (other than 401 or
-  403), each read is sent again on its own. At most 20 requests go in one POST.
+  own results and errors. When the server refuses a shared POST as a whole with 403 or another
+  4xx (except 401, 408 and 429), each read is sent again on its own; a 401, server error,
+  timeout or rate limit is given to every caller, so an outage never leads to more POSTs. At
+  most 20 requests go in one POST.
 
   ```python
   async with api.batched():

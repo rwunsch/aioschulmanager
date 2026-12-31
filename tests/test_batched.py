@@ -161,3 +161,52 @@ async def test_large_batches_are_split(api: SchulmanagerAPI, mock: aioresponses,
 
     assert all(answer == HOURS for answer in answers)
     assert [len(endpoints(call)) for call in posts(mock)] == [20, 5]
+
+
+async def test_shared_403_is_resent_one_by_one_without_another_login(api: SchulmanagerAPI, mock: aioresponses) -> None:
+    await logged_in(api, mock)
+    mock.post(CALLS_URL, status=403, payload={})
+    mock.post(CALLS_URL, payload=results({"status": 200, "data": HOURS}))
+    mock.post(CALLS_URL, status=403, payload={})  # the letters alone: refused, an optional read
+
+    async with api.batched():
+        hours, letters = await asyncio.gather(api.get_class_hours(), api.get_letters(), return_exceptions=True)
+
+    assert hours == HOURS
+    assert isinstance(letters, SchulmanagerAPIError)
+    assert len(posts(mock, LOGIN_URL)) == 1  # only the first login
+    assert api.posts_sent == 3
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_server_error_or_rate_limit_is_shared_not_resent(
+    api: SchulmanagerAPI, mock: aioresponses, status: int
+) -> None:
+    await logged_in(api, mock)
+    mock.post(CALLS_URL, status=status, payload={})
+
+    async with api.batched():
+        answers = await asyncio.gather(*[api.get_class_hours() for _ in range(4)], return_exceptions=True)
+
+    assert all(isinstance(answer, SchulmanagerAPIError) for answer in answers)
+    assert api.posts_sent == 1
+
+
+async def test_cancelled_send_leaves_no_caller_waiting(api: SchulmanagerAPI, mock: aioresponses) -> None:
+    await logged_in(api, mock)
+    sent = asyncio.Event()
+
+    async def never_answers(url: Any, **kwargs: Any) -> CallbackResult:
+        sent.set()
+        await asyncio.sleep(3600)
+        return CallbackResult(payload={})
+
+    mock.post(CALLS_URL, callback=never_answers)
+    async with api.batched():
+        callers = [asyncio.ensure_future(api.get_class_hours()) for _ in range(3)]
+        await sent.wait()
+        assert api._batch_flush is not None
+        api._batch_flush.cancel()
+        answers = await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), 1)
+
+    assert all(isinstance(answer, BaseException) for answer in answers)

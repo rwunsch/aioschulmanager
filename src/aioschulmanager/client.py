@@ -534,9 +534,11 @@ class SchulmanagerAPI:
         ``asyncio.gather``) share one ``/api/calls`` POST, as the web client does.
         Each caller still gets only its own results, with its own errors, retries
         and logins. Requests with a different token or bundle version go in their
-        own POST. When the server refuses a shared POST as a whole (other than
-        401/403), each request is sent again on its own, so one bad request cannot
-        fail the others.
+        own POST. When the server refuses a shared POST as a whole with 403 or
+        another 4xx (except 401, 408 and 429), each request is sent again on its
+        own, so one bad request cannot fail the others. A 401, a server error, a
+        timeout or a rate limit is given to every caller: one login answers a 401,
+        and an outage never leads to more POSTs.
         """
         self._batch_depth += 1
         try:
@@ -570,11 +572,13 @@ class SchulmanagerAPI:
 
     async def _flush_batch(self) -> None:
         """Send what joined the batch: one POST per token and bundle version."""
+        taken: list[Any] = []  # every caller taken out of the queue, until answered
         try:
             while self._batch_queue:
                 for _ in range(BATCH_GATHER_TURNS):
                     await asyncio.sleep(0)
                 queued, self._batch_queue = self._batch_queue, []
+                taken = queued
                 groups: dict[tuple[str, str | None], list[Any]] = {}
                 for item in queued:
                     groups.setdefault((item[1], item[2]), []).append(item)
@@ -588,7 +592,8 @@ class SchulmanagerAPI:
                     if chunk:
                         await self._send_group(chunk, version, token)
         except BaseException as err:
-            for *_, future in self._batch_queue:
+            # Cancelled or failed: no caller may wait forever.
+            for *_, future in taken + self._batch_queue:
                 if not future.done():
                     future.set_exception(err if isinstance(err, Exception) else asyncio.CancelledError())
             self._batch_queue = []
@@ -607,8 +612,12 @@ class SchulmanagerAPI:
                 if not future.done():
                     future.set_exception(err)
             return
-        if status >= 400 and status not in (401, 403):
-            # The whole POST was refused; it may be one request's fault.
+        if status == 403 or (400 <= status < 500 and status not in (401, 408, 429)):
+            # The whole POST was refused, which may be one request's fault (a 403 can be
+            # one module's): each request is sent again on its own, so the others are
+            # not refused with it and no read logs in again for another's refusal.
+            # A 401 (the session) is shared and answered by one login; a server error,
+            # timeout or rate limit is shared too, so it never leads to more POSTs.
             for item in items:
                 await self._deliver(item, version, token)
             return

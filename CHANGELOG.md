@@ -5,9 +5,11 @@
 ### Added
 
 - `SchulmanagerAPI.batched()`: reads started together inside the block share one POST to
-  `/api/calls`. Each caller gets only its own results, errors, retries and logins; a POST
-  the server refuses as a whole (other than 401/403) is sent again one read at a time. At
-  most 20 requests per POST. `posts_sent` counts the POSTs a client sent.
+  `/api/calls`. Each caller gets only its own results, errors, retries and logins. A POST
+  the server refuses as a whole with 403 or another 4xx (except 401, 408 and 429) is sent
+  again one read at a time; a 401, server error, timeout or rate limit is shared, so an
+  outage never leads to more POSTs. At most 20 requests per POST. `posts_sent` counts the
+  POSTs a client sent.
 
 ### Changed
 
