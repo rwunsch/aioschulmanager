@@ -59,6 +59,17 @@ the discovered `bundleVersion` (see below), so the public web app is not fetched
   remembered devices (`user_device`, with `on_device_update` called on every change).
 - **Batched calls** to `/api/calls`: every read is one or more `{moduleName, endpointName,
   parameters}` requests sent together, and every result is checked on its own status.
+  Inside `async with api.batched():`, reads started together (for example with
+  `asyncio.gather`) share one POST, as the web client does. Each caller still gets only its
+  own results and errors; when the server refuses a shared POST as a whole (other than 401 or
+  403), each read is sent again on its own. At most 20 requests go in one POST.
+
+  ```python
+  async with api.batched():
+      hours, homework = await asyncio.gather(api.get_class_hours(), api.get_homework(student_id))
+  ```
+- **One login at a time**: when several reads find the session missing or rejected at once,
+  one of them logs in and the others use its token, or its error, instead of logging in too.
 - **bundleVersion discovery**: the API rejects requests without the current version of the web
   client. The client reads it from the public web app (bounded: at most 96 resources, two import
   levels, 30 seconds) and discovers it again only after the server rejected it, at most once an
